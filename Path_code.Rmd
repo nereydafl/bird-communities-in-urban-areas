@@ -1,0 +1,315 @@
+---
+title: "Urban_Comunities_Path"
+author: "Nereyda"
+date: "2026-12-07"
+output: html_document
+---
+
+```{r}
+install.packages(
+  "cmdstanr",
+  repos = c("https://stan-dev.r-universe.dev", getOption("repos"))
+)
+library(cmdstanr)
+check_cmdstan_toolchain(fix = TRUE)
+install_cmdstan()
+
+library(diagram)
+library(bayesplot)
+library(readr)
+library(brms)
+library(RCurl)
+library(brms)
+library(bayesplot)
+library(posterior)
+library(ggplot2)
+
+CI_PROB <- 0.90   # <-- credible interval width used throughout this script
+
+```
+
+#Data preparation
+```{r}
+raw_url <- "https://raw.githubusercontent.com/nereydafl/bird-communities-in-urban-areas/refs/heads/main/Path_data.csv"
+df<- read.csv(raw_url, stringsAsFactors = FALSE)
+
+df$Site <- factor(df$Site)
+df$Pair <- factor(df$Pair)
+
+ ## SE_Status as a factor, releveled so "Low" is the reference ------
+df$SE_Status <- factor(df$SE_Status, levels = c("Low", "High"))
+## Resulting coefficient name: "SE_StatusHigh" -- the High-vs-Low contrast,
+## holding Pair constant.
+
+## Standardize all continuous variables (NOT SE_Status) -----------
+vars_to_scale <- c(
+  "P500m_Vegetation", "Woody_Plants", "Avg_Shannon_Flower",
+  "Fruiting_Plant_Abundance", "Wild_Fruiting_Plants",
+  "Bird_Rel_Abund"
+)
+df[vars_to_scale] <- lapply(df[vars_to_scale], function(x) as.numeric(scale(x)))
+
+veg_vars <- c("P500m_Vegetation", "Woody_Plants", "Avg_Shannon_Flower",
+              "Fruiting_Plant_Abundance", "Wild_Fruiting_Plants")
+
+re_term <- "(1 | Pair)"   # Pair-only random intercept
+
+## Build bf() formulas ---------------------------------------------------
+veg_formulas <- lapply(veg_vars, function(v) {
+  bf(as.formula(paste0(v, " ~ SE_Status + ", re_term)))
+})
+
+bird_rhs <- paste(c("SE_Status", veg_vars, re_term), collapse = " + ")
+bird_formula <- bf(as.formula(paste0("Bird_Rel_Abund ~ ", bird_rhs)))
+
+all_formulas <- c(veg_formulas, list(bird_formula))
+
+mv_formula <- Reduce(`+`, all_formulas) + set_rescor(TRUE)
+
+## Weakly informative, per-response priors ---------------------------------
+## (global priors without `resp` fail .validate_prior() for this brms
+## version in multivariate models -- built per-response instead)
+resp_vars <- c(veg_vars, "Bird_Rel_Abund")
+resp_tags <- gsub("[_.]", "", resp_vars)
+
+priors <- c(
+  do.call(c, lapply(resp_tags, function(r) set_prior("normal(0, 1)", class = "b", resp = r))),
+  do.call(c, lapply(resp_tags, function(r) set_prior("normal(0, 1)", class = "Intercept", resp = r))),
+  do.call(c, lapply(resp_tags, function(r) set_prior("exponential(1)", class = "sigma", resp = r))),
+  do.call(c, lapply(resp_tags, function(r) set_prior("exponential(1)", class = "sd", resp = r)))
+)
+
+## If you ever hit a prior-mismatch error, inspect valid slots:
+# print(get_prior(mv_formula, data = df), n = 200)
+```
+
+#Fast exploratory run 
+```{r}
+
+path_fit_explore <- brm(
+  formula = mv_formula,
+  data    = df,
+  prior   = priors,
+  chains  = 4,
+  iter    = 10000,
+  warmup  = 5000,
+  cores   = parallel::detectCores(),
+  seed    = 123,
+  backend = "cmdstanr",
+  control = list(adapt_delta = 0.90, max_treedepth = 12)
+)
+
+summary(path_fit_explore, prob = CI_PROB)
+
+rhats_explore <- brms::rhat(path_fit_explore)
+max(rhats_explore, na.rm = TRUE)                 # want < 1.05
+sort(rhats_explore, decreasing = TRUE)[1:15]
+
+np_explore <- nuts_params(path_fit_explore)
+sum(np_explore$Value[np_explore$Parameter == "divergent__"])   # want 0 (few tolerable)
+```
+
+#Posterior Diagnostic & Visualization
+```{r}
+
+fit <- path_fit_explore    # <-- change to path_fit once Stage 2 is run
+
+## ---- 3.0 Detect bird outcome automatically ----------------------------
+resp_names <- fit$formula$responses
+bird_resp  <- resp_names[!resp_names %in% c(
+  "P500mVegetation", "WoodyPlants", "AvgShannonFlower",
+  "FruitingPlantAbundance", "WildFruitingPlants"
+)]
+cat("Detected bird outcome (resp tag):", bird_resp, "\n")
+
+## ---- IMPORTANT: use posterior::as_draws_*(), NOT fit$draws() ----------
+## fit is a brmsfit (from brm()), not a cmdstanr fit object. brmsfit has
+## no $draws() method -- fit$draws() silently returns NULL, and NULL()
+## throws "attempt to apply non-function". Use as_draws_array()/
+## as_draws_df() from the posterior package instead.
+draws_arr <- as_draws_array(fit)   # for bayesplot (mcmc_* functions)
+draws_df  <- as_draws_df(fit)      # tidy data frame, for custom summaries
+
+## ---- 3.1 Trace plots (visual convergence check) -----------------------
+se_status_pars <- c(
+  "b_P500mVegetation_SE_StatusHigh",
+  "b_WoodyPlants_SE_StatusHigh",
+  "b_AvgShannonFlower_SE_StatusHigh",
+  "b_FruitingPlantAbundance_SE_StatusHigh",
+  "b_WildFruitingPlants_SE_StatusHigh",
+  paste0("b_", bird_resp, "_SE_StatusHigh")
+)
+mcmc_trace(draws_arr, pars = se_status_pars)
+ggsave("trace_se_status_paths.png", width = 10, height = 8)
+
+veg_to_bird_pars <- paste0("b_", bird_resp, "_", c(
+  "P500m_Vegetation", "Woody_Plants", "Avg_Shannon_Flower",
+  "Fruiting_Plant_Abundance", "Wild_Fruiting_Plants"
+))
+mcmc_trace(draws_arr, pars = veg_to_bird_pars)
+ggsave("trace_veg_to_bird_paths.png", width = 10, height = 8)
+
+## ---- 3.2 Posterior density + CI plots (90% CrI) ------------------------
+mcmc_areas(
+  draws_arr, pars = se_status_pars,
+  prob = CI_PROB, point_est = "median"
+) + ggtitle("Posterior: SE_Status (High vs Low) -> vegetation metrics & bird outcome",
+            subtitle = paste0(CI_PROB * 100, "% credible interval"))
+ggsave("posterior_se_status_paths.png", width = 8, height = 6)
+
+mcmc_areas(
+  draws_arr, pars = veg_to_bird_pars,
+  prob = CI_PROB, point_est = "median"
+) + ggtitle(paste("Posterior: vegetation metrics ->", bird_resp),
+            subtitle = paste0(CI_PROB * 100, "% credible interval"))
+ggsave("posterior_veg_to_bird_paths.png", width = 8, height = 6)
+
+## Combined forest-style plot (intervals only, easier to scan at once)
+mcmc_intervals(
+  draws_arr, pars = c(se_status_pars, veg_to_bird_pars),
+  prob = CI_PROB, prob_outer = 0.97, point_est = "median"
+) + geom_vline(xintercept = 0, linetype = "dashed", color = "red") +
+  ggtitle("All structural paths: 90% posterior credible intervals")
+ggsave("posterior_all_paths_forest.png", width = 8, height = 8)
+
+## ---- 3.3 Random-effect (Pair) variance components ----------------------
+sd_pars <- grep("^sd_Pair__", variables(draws_arr), value = TRUE)
+mcmc_areas(draws_arr, pars = sd_pars, prob = CI_PROB) +
+  ggtitle("Posterior: Pair-level random-intercept SDs",
+          subtitle = paste0(CI_PROB * 100, "% credible interval"))
+ggsave("posterior_pair_sds.png", width = 8, height = 6)
+
+## ---- 3.4 Residual correlations among vegetation metrics (+ bird) --------
+rescor_pars <- grep("^rescor__", variables(draws_arr), value = TRUE)
+mcmc_intervals(draws_arr, pars = rescor_pars, prob = CI_PROB, prob_outer = 0.97) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "red") +
+  ggtitle("Residual correlations (vegetation tier + bird outcome)",
+          subtitle = paste0("Inner interval = ", CI_PROB * 100, "% CrI"))
+ggsave("posterior_rescor.png", width = 8, height = 10)
+
+## ---- 3.5 Numeric posterior summaries (median, 90% CrI, P(effect > 0)) ---
+summarize_draws_custom <- function(pars, ci_prob = CI_PROB) {
+  lower_q <- (1 - ci_prob) / 2
+  upper_q <- 1 - lower_q
+  draws_df[, pars, drop = FALSE] |>
+    as.data.frame() |>
+    sapply(function(x) {
+      c(
+        median  = median(x),
+        lowerCI = quantile(x, lower_q),
+        upperCI = quantile(x, upper_q),
+        P_gt_0  = mean(x > 0)
+      )
+    }) |>
+    t() |>
+    round(3)
+}
+
+cat("\n--- SE_Status (High vs Low) paths (90% CrI) ---\n")
+print(summarize_draws_custom(se_status_pars))
+
+cat("\n--- Vegetation ->", bird_resp, "paths (90% CrI) ---\n")
+print(summarize_draws_custom(veg_to_bird_pars))
+
+## ---- 3.6 Posterior predictive checks ------------------------------------
+pp_check(fit, resp = "P500mVegetation", ndraws = 100)
+ggsave("ppcheck_P500mVegetation.png", width = 6, height = 4)
+
+pp_check(fit, resp = bird_resp, ndraws = 100)
+ggsave(paste0("ppcheck_", bird_resp, ".png"), width = 6, height = 4)
+
+## ---- 3.7 Bayesian R^2 for the bird outcome (90% CrI) --------------------
+print(bayes_R2(fit, resp = bird_resp, probs = c(0.05, 0.95)))
+```
+
+#Path Diagram with individual loadings labeled
+```{r}
+## ---- 4.1 Pull median posterior estimates for every structural path ------
+## NOTE: in diagram::plotmat, the connection matrix M itself supplies the
+## arrow labels (it is designed to display path coefficients directly) --
+## so M must contain the actual rounded loadings, NOT a placeholder.
+all_path_pars <- c(se_status_pars, veg_to_bird_pars)
+path_medians  <- sapply(draws_df[, all_path_pars, drop = FALSE], median)
+names(path_medians) <- all_path_pars
+
+veg_labels  <- c("P500m\nVegetation", "Woody\nPlants", "Avg_Shannon\nFlower",
+                 "Fruiting_Plant\nAbundance", "Wild_Fruiting\nPlants")
+bird_label  <- bird_resp
+node_names  <- c("SE_Status\n(High vs Low)", veg_labels, bird_label)
+n_nodes     <- length(node_names)
+
+## Node index layout: 1 = SE_Status, 2:6 = vegetation metrics, 7 = bird outcome
+idx_SES  <- 1
+idx_veg  <- 2:6
+idx_bird <- 7
+
+## ---- 4.2 Build the connection matrix (value = median loading) -----------
+M <- matrix(0, nrow = n_nodes, ncol = n_nodes)
+dimnames(M) <- list(node_names, node_names)
+
+## plotmat convention: M[to, from] = value of the path FROM 'from' TO 'to'
+for (i in seq_along(veg_vars)) {
+  M[idx_veg[i], idx_SES] <- round(path_medians[se_status_pars[i]], 2)
+}
+M[idx_bird, idx_SES] <- round(path_medians[se_status_pars[6]], 2)
+for (i in seq_along(veg_vars)) {
+  M[idx_bird, idx_veg[i]] <- round(path_medians[veg_to_bird_pars[i]], 2)
+}
+
+## ---- 4.3 Build matching arrow-color matrix (sign of the loading) --------
+arr_col <- matrix("white", nrow = n_nodes, ncol = n_nodes)
+pos_col <- "forestgreen"
+neg_col <- "firebrick3"
+for (i in seq_along(veg_vars)) {
+  arr_col[idx_veg[i], idx_SES] <- if (M[idx_veg[i], idx_SES] >= 0) pos_col else neg_col
+}
+arr_col[idx_bird, idx_SES] <- if (M[idx_bird, idx_SES] >= 0) pos_col else neg_col
+for (i in seq_along(veg_vars)) {
+  arr_col[idx_bird, idx_veg[i]] <- if (M[idx_bird, idx_veg[i]] >= 0) pos_col else neg_col
+}
+
+## ---- 4.4 Layout coordinates (manual, 3-tier: SES -> veg -> bird) --------
+pos <- matrix(0, nrow = n_nodes, ncol = 2)
+pos[idx_SES, ]  <- c(0.5, 0.9)
+pos[idx_veg, 1] <- seq(0.05, 0.95, length.out = length(idx_veg))
+pos[idx_veg, 2] <- 0.5
+pos[idx_bird, ] <- c(0.5, 0.1)
+
+## ---- 4.5 Draw the diagram ------------------------------------------------
+## M itself supplies the arrow text (the real posterior median loadings),
+## so no separate label matrix is needed -- this is what fixes the earlier
+## "every arrow labeled 1" bug.
+png("path_diagram_with_loadings.png", width = 1200, height = 900, res = 110)
+plotmat(
+  M, pos = pos, name = node_names,
+  box.type = "rect", box.size = 0.11, box.prop = 0.5,
+  box.col = "lightblue1", box.cex = 0.8,
+  arr.type = "triangle", arr.length = 0.3, arr.width = 0.2,
+  arr.lwd = 3, arr.col = arr_col, txt.col = "black",
+  shadow.size = 0, cex.txt = 0.9,
+  main = paste0("Path model: SE_Status -> vegetation -> ", bird_resp,
+                "\n(edge labels = posterior median loading, ", CI_PROB * 100, "% CrI run)")
+)
+dev.off()
+
+cat("\nSaved path diagram with individual loadings to path_diagram_with_loadings.png\n")
+
+library(brms)
+draws <- as_draws_df(path_fit_explore)
+
+# % of posterior draws > 0 for each coefficient
+vars <- c("b_P500mVegetation_SE_StatusHigh",
+          "b_WoodyPlants_SE_StatusHigh",
+          "b_AvgShannonFlower_SE_StatusHigh",
+          "b_FruitingPlantAbundance_SE_StatusHigh",
+          "b_WildFruitingPlants_SE_StatusHigh",
+          "b_BirdRelAbund_SE_StatusHigh",
+          "b_BirdRelAbund_P500m_Vegetation",
+          "b_BirdRelAbund_Woody_Plants",
+          "b_BirdRelAbund_Avg_Shannon_Flower",
+          "b_BirdRelAbund_Fruiting_Plant_Abundance",
+          "b_BirdRelAbund_Wild_Fruiting_Plants")
+
+sapply(draws[vars], function(x) mean(x > 0) * 100)
+
+```
