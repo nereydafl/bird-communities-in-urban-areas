@@ -1,0 +1,126 @@
+---
+title: "Hmsc_Urban_birds"
+author: "Nereyda Falconi"
+date: "2024-07-01"
+output: html_document
+---
+```{r}
+library(readr)
+library(Hmsc)
+library(ape)
+library(dplyr)
+```
+
+
+```{r}
+raw_url <- "https://raw.githubusercontent.com/nereydafl/bird-communities-in-urban-areas/refs/heads/main/Hmsc_data.csv"
+data_T<- read.csv(raw_url, stringsAsFactors = FALSE)
+```
+
+#creat a species matrix 
+```{r}
+Y1 <- colnames(data_T)[14:31]
+Y1=as.matrix(Y1)
+
+```
+
+#model data formating
+```{r}
+studyDesign = data.frame(year = as.factor(data_T$Year) , site = as.factor(data_T$Site), transect = as.factor(data_T$Transect_ID), samples= as.factor(data_T$TransID_visit))
+rLt = HmscRandomLevel(units=studyDesign$year)
+rL1 = HmscRandomLevel(units=studyDesign$site)
+rL2 = HmscRandomLevel(units=studyDesign$transect)
+
+```
+
+#create data for model
+```{r}
+XDatat = data.frame(status=as.factor(data_T$SE_Status), 
+                    Twoody=scale(data_T$Total_Woody),  
+                    Hfruit=scale(data_T$H_Fr_abu),
+                    Hflower=scale(data_T$H_Fl_abu), 
+                    Veg500=scale(data_T$P500_Vegetation), 
+                    wildP= scale(data_T$WP_H_Total),
+                    SH_fruit = scale(data_T$Shannon_H_SumFruit))
+
+XFormulat = ~ status +Twoody +Hfruit +Hflower +wildP +Veg500 + SH_fruit
+```
+
+#philogenetic data
+```{r}
+tree_url <- "https://raw.githubusercontent.com/nereydafl/bird-communities-in-urban-areas/refs/heads/main/consensus.tree_urban_birds.tre"
+phyloTree1 <- read.tree(tree_url)
+```
+
+#make the model
+```{r}
+TT1= Hmsc( Y=Y1, XData = XData, XFormula=XFormulat, phyloTree = phyloTree1, distr="poisson", studyDesign=studyDesign, ranLevels=list(year=rLt, site=rL1,transect=rL2))
+
+```
+
+#model settings
+```{r}
+nChains = 3 
+samples = 10000
+thin = 100
+transient = 100*thin # burn-in
+verbose=100*thin #how frequent you see the mcmc progress
+```
+
+#run mcmc.This takes around 16.62 hours depending on your computer
+```{r}
+start.time <- Sys.time()
+model_TT1= sampleMcmc(TT1, thin=thin,transient = transient,
+                          samples=samples, 
+                          nChains = nChains, verbose = verbose,
+                   nParallel=3)
+end.time <- Sys.time()
+time.taken <- round(end.time - start.time,2)
+time.taken 
+```
+
+#save mcmc
+```{r}
+filename =paste0("path...model_TT1",as.character(nChains),
+                 "_samples_",as.character(samples),
+                 "_thin_",as.character(thin))
+save(model_TT1,file = filename)
+```
+
+#see results and model performance
+```{r}
+mpost = convertToCodaObject(model_TT1)
+summary(mpost$Beta)
+summary(mpost$Rho)
+
+hist(effectiveSize(mpost$Beta), 
+     main = "Histogram of Effective Sample Size", 
+     xlab = "ESS", 
+     ylab = "Frequency")
+
+hist(
+  gelman.diag(mpost$Beta, multivariate=FALSE)$psrf, # Using the point estimate column of the PSRF
+  main = expression("Histogram of Gelman-Rubin statistic (" * hat(R) * ")"), 
+  xlab = expression("Gelman-Rubin statistic (" * hat(R) * ")"), 
+  ylab = "Frequency" # Fixed your typo from "Frequancy" as well
+)
+
+```
+
+# check model performance
+```{r}
+predsP =computePredictedValues(model_TT1, expected=FALSE)
+M_TT1 =evaluateModelFit(hM=model_TT1, predY=predsP)
+
+mean(M_TT1$O.AUC) 
+mean(M_TT1$O.TjurR2) 
+```
+
+#vizualized betas
+```{r}
+postBeta1 = getPostEstimate(model_TT1, parName="Beta")
+plotBeta(model_TT1, post=postBeta1, param="Support", plotTree=TRUE,supportLevel = 0.95, split=.4, spNamesNumbers = c(T,T))
+
+```
+
+
